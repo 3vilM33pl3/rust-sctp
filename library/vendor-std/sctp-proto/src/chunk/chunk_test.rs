@@ -769,3 +769,36 @@ fn test_select_ack_chunk_followed_by_a_payload_data_chunk() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn test_init_trailing_four_byte_param() -> Result<()> {
+    use crate::param::param_forward_tsn_supported::ParamForwardTsnSupported;
+    use crate::param::param_supported_extensions::ParamSupportedExtensions;
+
+    // Forward-TSN-Supported is a bare 4-byte header. As the last parameter it
+    // used to be skipped, so the INIT lost the peer's PR-SCTP support.
+    let init = ChunkInit {
+        is_ack: false,
+        initiate_tag: 1,
+        advertised_receiver_window_credit: 1024,
+        num_outbound_streams: 1,
+        num_inbound_streams: 1,
+        initial_tsn: 1,
+        params: vec![
+            Box::new(ParamSupportedExtensions {
+                chunk_types: vec![CT_FORWARD_TSN],
+            }),
+            Box::new(ParamForwardTsnSupported {}),
+        ],
+    };
+    let raw = init.marshal()?;
+    let parsed = ChunkInit::unmarshal(&raw)?;
+    assert_eq!(parsed.params.len(), 2, "trailing 4-byte parameter was dropped");
+    assert!(
+        parsed.params[1]
+            .as_any()
+            .downcast_ref::<ParamForwardTsnSupported>()
+            .is_some()
+    );
+    Ok(())
+}

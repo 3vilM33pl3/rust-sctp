@@ -405,6 +405,8 @@ pub const SCTP_COMM_UP: u16 = 0;
 #[cfg(target_os = "linux")]
 pub const SCTP_COMM_LOST: u16 = 1;
 #[cfg(target_os = "linux")]
+pub const SCTP_SHUTDOWN_COMP: u16 = 3;
+#[cfg(target_os = "linux")]
 pub const SCTP_CANT_STR_ASSOC: u16 = 4;
 
 #[cfg(target_os = "linux")]

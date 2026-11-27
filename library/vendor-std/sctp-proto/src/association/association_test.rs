@@ -1031,3 +1031,77 @@ fn test_out_of_band_rwnd_negotiation() {
         "rwnd should be remote's advertised window"
     );
 }
+
+#[test]
+fn test_shutdown_carries_received_cumulative_tsn() -> Result<()> {
+    // The two directions of an association have unrelated TSN spaces. SHUTDOWN
+    // acknowledges what was received, like a SACK; sending the local send-side
+    // ack point made peers abort with Protocol Violation (RFC 9260 6.2).
+    let mut a = create_association(TransportConfig::default());
+    a.peer_last_tsn = 100;
+    a.cumulative_tsn_ack_point = 0x8000_0000;
+    a.will_send_shutdown = true;
+    a.set_state(AssociationState::ShutdownSent);
+
+    let (raw, keep_open) = a.gather_outbound_shutdown_packets(vec![], Instant::now());
+    assert!(keep_open);
+    assert_eq!(raw.len(), 1);
+    let pkt = Packet::unmarshal(&raw[0])?;
+    let shutdown = pkt.chunks[0]
+        .as_any()
+        .downcast_ref::<ChunkShutdown>()
+        .expect("SHUTDOWN chunk");
+    assert_eq!(shutdown.cumulative_tsn_ack, 100);
+    Ok(())
+}
+
+#[test]
+fn test_shutdown_state_flags() -> Result<()> {
+    let mut a = create_association(TransportConfig::default());
+    a.set_state(AssociationState::Established);
+    assert!(!a.is_shutdown_received());
+    a.handle_shutdown(&ChunkShutdown { cumulative_tsn_ack: 0 })?;
+    assert!(a.is_shutdown_received());
+    assert_eq!(a.state(), AssociationState::ShutdownAckSent);
+    assert!(!a.is_shutdown_complete());
+    a.handle_shutdown_complete(&ChunkShutdownComplete {})?;
+    assert!(a.is_shutdown_complete());
+    assert!(a.is_closed());
+
+    // An abort is not a completed shutdown.
+    let mut b = create_association(TransportConfig::default());
+    b.set_state(AssociationState::Established);
+    b.close()?;
+    assert!(b.is_closed());
+    assert!(!b.is_shutdown_complete());
+    Ok(())
+}
+
+#[test]
+fn test_abort_sent_on_inbound_error() -> Result<()> {
+    let mut a = create_association(TransportConfig::default());
+    a.handshake_completed = true;
+    a.set_state(AssociationState::Established);
+    a.control_queue.clear(); // the client's INIT
+
+    // An ABORT from the peer is never answered with an ABORT.
+    a.abort_on_error(&Error::ErrAbortChunk(String::new()));
+    assert!(a.control_queue.is_empty());
+
+    // An oversized message aborts with Out of Resource, so the peer stops
+    // retransmitting into a closed association.
+    a.abort_on_error(&Error::ErrInboundPacketTooLarge);
+    assert_eq!(a.control_queue.len(), 1);
+    let raw = a.control_queue.pop_front().unwrap().marshal()?;
+    let pkt = Packet::unmarshal(&raw)?;
+    let abort = pkt.chunks[0].as_any().downcast_ref::<ChunkAbort>().expect("ABORT chunk");
+    assert_eq!(abort.error_causes.len(), 1);
+    assert_eq!(abort.error_causes[0].code, OUT_OF_RESOURCE);
+
+    // Before the handshake there is no verification tag to abort with.
+    let mut b = create_association(TransportConfig::default());
+    b.control_queue.clear();
+    b.abort_on_error(&Error::ErrInboundPacketTooLarge);
+    assert!(b.control_queue.is_empty());
+    Ok(())
+}
