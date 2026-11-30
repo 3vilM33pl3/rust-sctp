@@ -1,0 +1,120 @@
+# SCTP test gate for the SCTP development branch.
+#
+# Commits land on sctp-1.100 without pull requests, so this is the gate:
+# every push builds a stage 1 toolchain on the self-hosted SCTP runner and
+# runs the std SCTP tests, the vendored sctp-proto tests, the feature-client
+# tests, and the SCTP-over-UDP interop matrix against go-sctp main.
+#
+# The upstream Rust ci.yml does not apply to this fork: on this branch it
+# always fails with "PRs changing the nightly channel should be sent to main".
+#
+# The checkout is kept between runs (clean: false) so build/ and the LLVM
+# built from source are reused; only the first run builds LLVM.
+name: SCTP gate
+
+on:
+  push:
+    branches:
+      - sctp-1.100
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sctp-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: SCTP tests and interop
+    runs-on: [self-hosted, linux, sctp]
+    timeout-minutes: 600
+    steps:
+      - name: Check SCTP kernel support
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -e /proc/net/sctp/assocs ]] || { echo "SCTP kernel support is not active (sudo modprobe sctp)"; exit 1; }
+
+      - name: Checkout rust-sctp
+        uses: actions/checkout@v4
+        with:
+          path: rust
+          clean: false
+          fetch-depth: 0
+
+      - name: Checkout go-sctp
+        uses: actions/checkout@v4
+        with:
+          repository: 3vilM33pl3/go-sctp
+          ref: main
+          path: go
+          clean: false
+
+      - name: Configure bootstrap
+        shell: bash
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          cat >bootstrap.toml <<TOML
+          # Written by .github/workflows/sctp-gate.yml
+          change-id = "ignore"
+          profile = "dist"
+
+          [build]
+          extended = false
+          jobs = $(getconf _NPROCESSORS_ONLN)
+
+          [llvm]
+          download-ci-llvm = false
+          ninja = true
+
+          [rust]
+          channel = "dev"
+          download-rustc = false
+          deny-warnings = true
+          TOML
+
+      - name: Build stage 1 std
+        shell: bash
+        working-directory: rust
+        run: python3 x.py build library --stage 1
+
+      - name: std SCTP tests
+        shell: bash
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          python3 x.py test library/std --stage 1 --test-args net::sctp
+          python3 x.py test library/std --stage 1 --doc --test-args sctp
+
+      - name: Vendored sctp-proto tests
+        shell: bash
+        working-directory: rust
+        run: build/x86_64-unknown-linux-gnu/stage0/bin/cargo test --manifest-path library/vendor-std/sctp-proto/Cargo.toml
+
+      - name: sctp-feature-client tests
+        shell: bash
+        working-directory: rust
+        run: build/x86_64-unknown-linux-gnu/stage0/bin/cargo test --manifest-path src/tools/sctp-feature-client/Cargo.toml
+
+      - name: Build go-sctp toolchain
+        shell: bash
+        working-directory: go/src
+        run: ./make.bash
+
+      - name: SCTP-over-UDP interop with Go
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUSTC="$PWD/rust/build/x86_64-unknown-linux-gnu/stage1/bin/rustc" \
+            ./go/misc/sctp-interop/udp/run_matrix.sh
+
+      - name: Upload interop logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sctp-udp-interop-logs
+          path: go/misc/sctp-interop/udp/logs/
+          if-no-files-found: ignore
