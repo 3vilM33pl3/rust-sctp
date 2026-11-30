@@ -97,7 +97,12 @@ jobs:
       - name: sctp-feature-client tests
         shell: bash
         working-directory: rust
-        run: build/x86_64-unknown-linux-gnu/stage0/bin/cargo test --manifest-path src/tools/sctp-feature-client/Cargo.toml
+        # The client uses std's SCTP API, so it builds with the stage 1 rustc.
+        run: |
+          set -euo pipefail
+          b="$PWD/build/x86_64-unknown-linux-gnu"
+          RUSTC="$b/stage1/bin/rustc" CARGO_TARGET_DIR="$b/sctp-feature-client" \
+            "$b/stage0/bin/cargo" test --manifest-path src/tools/sctp-feature-client/Cargo.toml
 
       - name: Build go-sctp toolchain
         shell: bash
