@@ -798,8 +798,13 @@ fn one_to_many_socket_can_still_send_to_stream_listener() {
 #[test]
 fn recv_message_reports_shutdown_notifications() {
     let Some((listener, addr)) = localhost_listener() else { return };
+    // The client subscribes to events after connect returns. A SHUTDOWN that
+    // arrives before the subscription produces no notification, so the server
+    // waits until the client has subscribed.
+    let (subscribed_tx, subscribed_rx) = crate::sync::mpsc::channel::<()>();
     let server = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
+        subscribed_rx.recv().unwrap();
         let info = SctpSendInfo { stream: 3, ppid: 301, ..SctpSendInfo::default() };
         stream.send_with_info(b"hello", Some(&info)).unwrap();
         // SCTP delivers the DATA before the SHUTDOWN that follows it; no pause needed.
@@ -816,6 +821,7 @@ fn recv_message_reports_shutdown_notifications() {
         })
         .unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    subscribed_tx.send(()).unwrap();
 
     let mut buf = [0u8; 1024];
     let received = stream.recv_message(&mut buf).unwrap();
