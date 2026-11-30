@@ -3,6 +3,7 @@ use crate::association::stats::AssociationStats;
 use crate::chunk::Chunk;
 use crate::chunk::ErrorCauseUnrecognizedChunkType;
 use crate::chunk::USER_INITIATED_ABORT;
+use crate::chunk::{ErrorCause, OUT_OF_RESOURCE, PROTOCOL_VIOLATION};
 use crate::chunk::chunk_abort::ChunkAbort;
 use crate::chunk::chunk_cookie_ack::ChunkCookieAck;
 use crate::chunk::chunk_cookie_echo::ChunkCookieEcho;
@@ -172,6 +173,10 @@ pub struct Association {
 
     will_send_shutdown_ack: bool,
     will_send_shutdown_complete: bool,
+    /// A SHUTDOWN arrived from the peer (graceful close started remotely).
+    shutdown_received: bool,
+    /// The SHUTDOWN / SHUTDOWN ACK / SHUTDOWN COMPLETE exchange finished.
+    shutdown_completed: bool,
 
     // Reconfig
     my_next_rsn: u32,
@@ -262,6 +267,8 @@ impl Default for Association {
 
             will_send_shutdown_ack: false,
             will_send_shutdown_complete: false,
+            shutdown_received: false,
+            shutdown_completed: false,
 
             // Reconfig
             my_next_rsn: 0,
@@ -586,6 +593,7 @@ impl Association {
         if !keep_open {
             // SHUTDOWN-COMPLETE is the last datagram. Previously the sender
             // stayed in ShutdownSent forever after putting it on the wire.
+            self.shutdown_completed = true;
             let _ = self.close();
         }
         if contents.is_empty() {
@@ -669,6 +677,7 @@ impl Association {
 
                     if let Err(err) = self.handle_inbound(pkt, transmit.now) {
                         error!("handle_inbound got err: {}", err);
+                        self.abort_on_error(&err);
                         let _ = self.close();
                     }
                 } else {
@@ -676,6 +685,42 @@ impl Association {
                 }
             } //TODO:
         }
+    }
+
+    /// Tell the peer that this side is tearing the association down because
+    /// of `err`. Without it the peer keeps retransmitting into a closed
+    /// association until its own retransmission limit fires.
+    fn abort_on_error(&mut self, err: &Error) {
+        if !self.handshake_completed || self.state() == AssociationState::Closed {
+            return;
+        }
+        let code = match err {
+            // The peer aborted us: answering an ABORT with an ABORT is forbidden.
+            Error::ErrAbortChunk(_) => return,
+            // A message larger than this side accepts (RFC 9260 3.3.10.4).
+            Error::ErrInboundPacketTooLarge => OUT_OF_RESOURCE,
+            _ => PROTOCOL_VIOLATION,
+        };
+        let abort = ChunkAbort {
+            error_causes: vec![ErrorCause {
+                code,
+                raw: Bytes::new(),
+            }],
+        };
+        self.control_queue
+            .push_back(self.create_packet(vec![Box::new(abort)]));
+        self.awake_write_loop();
+    }
+
+    /// Whether the peer has sent a SHUTDOWN chunk (`SCTP_SHUTDOWN_EVENT`).
+    pub fn is_shutdown_received(&self) -> bool {
+        self.shutdown_received
+    }
+
+    /// Whether the association closed through a completed graceful shutdown
+    /// (`SCTP_SHUTDOWN_COMP`), as opposed to an abort, error or timeout.
+    pub fn is_shutdown_complete(&self) -> bool {
+        self.shutdown_completed
     }
 
     /// Returns Association statistics
@@ -1730,6 +1775,9 @@ impl Association {
 
     fn handle_shutdown(&mut self, _: &ChunkShutdown) -> Result<Vec<Packet>> {
         let state = self.state();
+        if state != AssociationState::Closed {
+            self.shutdown_received = true;
+        }
 
         if state == AssociationState::Established {
             if !self.inflight_queue.is_empty() || !self.pending_queue.is_empty() {
@@ -1769,6 +1817,7 @@ impl Association {
         let state = self.state();
         if state == AssociationState::ShutdownAckSent {
             self.timers.stop(Timer::T2Shutdown);
+            self.shutdown_completed = true;
             self.close()?;
         }
 
@@ -2598,8 +2647,12 @@ impl Association {
         if self.will_send_shutdown {
             self.will_send_shutdown = false;
 
+            // RFC 9260 section 6.2: the Cumulative TSN Ack of a SHUTDOWN is the
+            // last TSN *received* in sequence from the peer (the same value a
+            // SACK carries), not this side's send-side ack point. A peer that
+            // sees a value above the highest TSN it sent aborts the association.
             let shutdown = ChunkShutdown {
-                cumulative_tsn_ack: self.cumulative_tsn_ack_point,
+                cumulative_tsn_ack: self.peer_last_tsn,
             };
 
             if let Ok(raw) = self.create_packet(vec![Box::new(shutdown)]).marshal() {

@@ -440,6 +440,69 @@ mod udp_transport {
     }
 
     #[test]
+    fn udp_large_messages_and_graceful_shutdown_complete() {
+        use crate::sys::net::SCTP_SHUTDOWN_COMP;
+        let events = SctpEventMask { association: true, shutdown: true, ..Default::default() };
+        let listener = SctpListener::bind_with_config("127.0.0.1:0", config()).unwrap();
+        let client =
+            SctpStream::connect_with_config(listener.local_addr().unwrap(), config()).unwrap();
+        let server = accept(&listener);
+        for s in [&client, &server] {
+            s.subscribe_events(events).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        }
+        // Read one record in 64 KiB pieces, the way the interop harness does.
+        fn read_record(s: &SctpStream) -> Vec<u8> {
+            let mut buf = vec![0; 64 * 1024];
+            let mut record = Vec::new();
+            loop {
+                let r = s.recv_message(&mut buf).unwrap();
+                assert!(r.notification.is_none(), "unexpected {:?}", r.notification);
+                record.extend_from_slice(&buf[..r.len]);
+                if r.flags.end_of_record {
+                    return record;
+                }
+            }
+        }
+        // Larger than the engine's old 64 KiB cap, which black-holed the message.
+        let big: Vec<u8> = (0..300 * 1024).map(|i| (i * 7) as u8).collect();
+        client.send_with_info(&big, None).unwrap();
+        assert!(read_record(&server) == big);
+        server.send_with_info(&big, None).unwrap();
+        assert!(read_record(&client) == big);
+        assert_eq!(
+            client.send_with_info(&vec![0; 2 * 1024 * 1024 + 1], None).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut buf = [0; 16];
+        // The server sees the peer's SHUTDOWN, then the completed shutdown.
+        let r = server.recv_message(&mut buf).unwrap();
+        assert!(matches!(r.notification, Some(SctpNotification::Shutdown { .. })), "{r:?}");
+        let r = server.recv_message(&mut buf).unwrap();
+        assert!(
+            matches!(
+                r.notification,
+                Some(SctpNotification::AssociationChange { state: SCTP_SHUTDOWN_COMP, .. })
+            ),
+            "{r:?}"
+        );
+        assert_eq!(server.recv_message(&mut buf).unwrap().len, 0);
+        // So does the side that started it, followed by end of file.
+        let r = client.recv_message(&mut buf).unwrap();
+        assert!(
+            matches!(
+                r.notification,
+                Some(SctpNotification::AssociationChange { state: SCTP_SHUTDOWN_COMP, .. })
+            ),
+            "{r:?}"
+        );
+        let r = client.recv_message(&mut buf).unwrap();
+        assert!(r.len == 0 && r.notification.is_none(), "{r:?}");
+    }
+
+    #[test]
     fn udp_listener_roundtrip_metadata_and_partial_records() {
         let listener = SctpListener::bind_with_config("127.0.0.1:0", config()).unwrap();
         let client =

@@ -7,7 +7,7 @@ path-depend on crates that ship in the `rust-src` component.
 
 | Crate | Upstream version | Why it is vendored |
 | --- | --- | --- |
-| `sctp-proto` | 0.9.0 (webrtc-rs) | Sans-I/O SCTP protocol engine. Locally patched: `no_std` `Instant` shim (`src/instant.rs`), injectable random source (`with_random_source`), configurable INIT timeout, `thiserror` removed; `crc`, `log`, `rustc-hash` and `slab` replaced by in-crate code (`Crc32c` in `src/util.rs`, `src/slab.rs`, no-op log macros, plain `HashMap`). See `SYNC-RTC-SCTP.md` for the upstream sync procedure. |
+| `sctp-proto` | 0.9.0 (webrtc-rs) | Sans-I/O SCTP protocol engine. Locally patched: `no_std` `Instant` shim (`src/instant.rs`), injectable random source (`with_random_source`), configurable INIT timeout, SHUTDOWN carries the received cumulative TSN, a trailing 4-byte INIT parameter is parsed, an inbound protocol error sends ABORT, graceful-shutdown state accessors (`is_shutdown_received`/`is_shutdown_complete`), `thiserror` removed; `crc`, `log`, `rustc-hash` and `slab` replaced by in-crate code (`Crc32c` in `src/util.rs`, `src/slab.rs`, no-op log macros, plain `HashMap`). See `SYNC-RTC-SCTP.md` for the upstream sync procedure. |
 | `bytes` | crates.io | Used throughout `sctp-proto` (`Bytes`/`BytesMut`). |
 
 Each crate's `Cargo.toml` differs from the published one (`Cargo.toml.orig`) only by

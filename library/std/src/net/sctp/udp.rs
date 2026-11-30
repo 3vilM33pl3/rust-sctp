@@ -83,6 +83,15 @@ use crate::thread;
 use crate::time::Instant;
 
 const QUEUE_BYTES: usize = 1024 * 1024;
+/// Receive window the engine advertises. A message is reassembled inside this
+/// window before it is handed to the socket (the engine has no partial
+/// delivery), so it bounds the largest message that can be received.
+const RECEIVE_WINDOW: u32 = 4 * 1024 * 1024;
+/// Largest user message sent or accepted. Half the window, so two streams can
+/// each be reassembling a maximal message without closing the window. The
+/// engine's own default (64 KiB) is far below what kernel SCTP accepts; a
+/// larger incoming message aborts the association with Out of Resource.
+const MAX_MESSAGE: u32 = RECEIVE_WINDOW / 2;
 const MAX_ASSOCIATIONS: usize = 128;
 const TICK: Duration = Duration::from_millis(10);
 
@@ -162,7 +171,11 @@ struct Options {
 
 impl Options {
     fn transport(&self) -> TransportConfig {
-        let mut c = TransportConfig::default().with_random_source(crate::sys::random::fill_bytes);
+        let mut c = TransportConfig::default()
+            .with_random_source(crate::sys::random::fill_bytes)
+            .with_max_receive_buffer_size(RECEIVE_WINDOW)
+            .with_max_send_message_size(MAX_MESSAGE)
+            .with_max_receive_message_size(MAX_MESSAGE);
         if self.init.num_ostreams != 0 {
             c = c.with_max_num_outbound_streams(self.init.num_ostreams);
         }
@@ -210,6 +223,7 @@ struct Session {
     closed: bool,
     read_closed: bool,
     write_closed: bool,
+    shutdown_notified: bool,
     messages: VecDeque<Message>,
     notifications: VecDeque<SctpNotification>,
     queued_bytes: usize,
@@ -1037,6 +1051,7 @@ impl State {
                 closed: false,
                 read_closed: false,
                 write_closed: false,
+                shutdown_notified: false,
                 messages: VecDeque::new(),
                 notifications: VecDeque::new(),
                 queued_bytes: 0,
@@ -1193,10 +1208,36 @@ impl State {
                     }
                 }
             }
-            if s.connected && s.protocol.is_closed() && !s.closed {
-                s.closed = true;
+            // SCTP_SHUTDOWN_EVENT: the peer sent SHUTDOWN, as on a kernel socket.
+            if s.connected && !s.shutdown_notified && s.protocol.is_shutdown_received() {
+                s.shutdown_notified = true;
                 if s.options.events.shutdown {
                     s.notifications.push_back(SctpNotification::Shutdown { assoc_id: id });
+                }
+            }
+            if s.connected && s.protocol.is_closed() && !s.closed {
+                if s.protocol.is_shutdown_complete() {
+                    s.closed = true;
+                    if s.options.events.association {
+                        s.notifications.push_back(SctpNotification::AssociationChange {
+                            assoc_id: id,
+                            state: net_imp::SCTP_SHUTDOWN_COMP,
+                            error: 0,
+                            outbound_streams: 0,
+                            inbound_streams: 0,
+                        });
+                    }
+                } else if s.read_closed && !s.leased {
+                    // Nobody is left to read the error (the stream was dropped).
+                    s.closed = true;
+                } else {
+                    // Aborted by the peer, by a protocol error or by the
+                    // retransmission limit: report it as a lost association
+                    // (COMM_LOST / ECONNRESET), not as an orderly EOF.
+                    s.fail(io::const_error!(
+                        io::ErrorKind::ConnectionReset,
+                        "SCTP association aborted"
+                    ));
                 }
             }
             while s.closed && !s.endpoint_drained {
